@@ -16,15 +16,26 @@ __credits__ = []
 
 
 import json
+import os
 
 from typing import Any, Dict, List, Optional
 import urllib.parse
 import xml.etree.ElementTree as ElementTree
 
+from ccai.restclient.aws.awserror import ClientError
 from ccai.restclient.aws.awstransport import AwsTransport, endpoint_for
+from ccai.restclient.aws.ec2names import (
+    EC2_OPERATIONS,
+    EC2_REQUEST_LISTS,
+    EC2_REQUEST_MEMBERS,
+    EC2_RESPONSE_LISTS,
+    EC2_RESPONSE_MEMBERS,
+)
 from ccai.restclient.aws.querycodec import (
     decode_response,
+    decode_shaped_response,
     flatten_params,
+    rename_request_members,
     strip_namespace,
 )
 
@@ -78,12 +89,33 @@ class Ec2Client:
         """
             Invoke one EC2 action.
 
+            EC2 does not put the botocore member names on the wire, and the
+            wire name of a member depends on the shape it belongs to.  For an
+            action listed in :data:`EC2_OPERATIONS` the request members are
+            sent under their wire names (``Filters`` as ``Filter.N``,
+            ``Values`` as ``Value.M``, ``InstanceIds`` as ``InstanceId.N``)
+            and the response members are read back under their botocore names
+            (``<instanceState>`` as ``State``, ``<ipAddress>`` as
+            ``PublicIpAddress``).
+
+            An action that is NOT listed is still sent, with the parameter
+            names exactly as the caller spelled them and the response named
+            by the mechanical rule of :mod:`querycodec`; add it to
+            ``development/generate-ec2-names`` to have it renamed.
+
             :param action: The action name, e.g. ``DescribeVpcs``.
             :param kwargs: The action parameters, in botocore spelling.
 
             :returns: The decoded response.
         """
-        params = flatten_params(kwargs)
+        request_shape, response_shape = EC2_OPERATIONS.get(action,
+                                                           (None, None))
+
+        wire_kwargs = rename_request_members(
+            kwargs, request_shape, members=EC2_REQUEST_MEMBERS,
+            lists=EC2_REQUEST_LISTS)
+
+        params = flatten_params(wire_kwargs)
         params["Action"] = action
         params["Version"] = EC2_API_VERSION
 
@@ -97,7 +129,13 @@ class Ec2Client:
         self._transport.raise_for_status(response=response, method="POST",
                                          url=self._endpoint)
 
-        rtnval = self._transport.decode_xml(response=response)
+        if response_shape is None:
+            rtnval = self._transport.decode_xml(response=response)
+            return rtnval
+
+        rtnval = decode_shaped_response(
+            getattr(response, "text", ""), response_shape,
+            members=EC2_RESPONSE_MEMBERS, lists=EC2_RESPONSE_LISTS)
         return rtnval
 
     def __getattr__(self, name: str) -> Any:
@@ -378,23 +416,58 @@ class Route53Client:
         """
             List the account's hosted zones.
 
+            Route53 answers at most 100 zones per call and marks a partial
+            answer with ``IsTruncated`` and ``NextMarker``; every page is
+            fetched, because a zone missing from the listing reads as "no
+            such zone" to the caller.
+
             :returns: A dict carrying ``HostedZones``, each with ``Id`` and
                 ``Name``.
         """
         url = "{}/{}/hostedzone".format(self._endpoint, ROUTE53_API_VERSION)
 
-        response = self._transport.send(service="route53", method="GET",
-                                        url=url)
-        self._transport.raise_for_status(response=response, method="GET",
-                                         url=url)
+        collected: List[Any] = []
+        params: Dict[str, Any] = {}
+        markers_seen: List[str] = []
 
-        decoded = decode_response(getattr(response, "text", ""))
+        while True:
+            response = self._transport.send(service="route53", method="GET",
+                                            url=url, params=params)
+            self._transport.raise_for_status(response=response,
+                                             method="GET", url=url)
 
-        zones = decoded.get("HostedZones", [])
-        if isinstance(zones, list) is False:
-            zones = [zones]
+            decoded = decode_response(getattr(response, "text", ""))
 
-        rtnval = {"HostedZones": zones}
+            zones = decoded.get("HostedZones", [])
+            if isinstance(zones, list) is False:
+                # One zone decodes as a structure and none as an empty text
+                # node; both are normalised to a list.
+                zones = [zones] if isinstance(zones, dict) is True else []
+            collected.extend(zones)
+
+            if decoded.get("IsTruncated", False) is not True:
+                break
+
+            marker = str(decoded.get("NextMarker", "") or "")
+            if len(marker) == 0 or marker in markers_seen:
+                # A truncated page without a fresh marker cannot be continued,
+                # and returning what was read so far would under-report the
+                # account's zones.
+                err_msg_lines = ["Route53 answered a truncated hosted-zone "
+                                 "page that cannot be continued."]
+                err_msg_lines.append("URL: {}".format(url))
+                err_msg_lines.append("NEXT MARKER: {!r}".format(marker))
+                err_msg_lines.append("ZONES READ: {}".format(len(collected)))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ClientError(err_msg, code="InvalidPagination",
+                                  status=getattr(response, "status_code", 0),
+                                  detail="truncated page without a new "
+                                         "NextMarker",
+                                  body=getattr(response, "text", ""))
+            markers_seen.append(marker)
+            params = {"marker": marker}
+
+        rtnval = {"HostedZones": collected}
         return rtnval
 
     def change_resource_record_sets(self, *, HostedZoneId: str,
@@ -476,7 +549,11 @@ class JsonServiceClient:
             :param operation: The operation name, e.g. ``GetParameter``.
             :param kwargs: The operation parameters.
 
-            :returns: The decoded response.
+            :returns: The decoded response, empty when the body is empty.
+
+            :raises: :class:`ClientError` when a success response carries a
+                body that is not JSON (an intercepting proxy's HTML page, a
+                truncated body), which must not read as an empty answer.
         """
         payload: Dict[str, Any] = {}
         for name, value in kwargs.items():
@@ -503,9 +580,21 @@ class JsonServiceClient:
 
         try:
             decoded = response.json()
-        except Exception:
-            rtnval = {}
-            return rtnval
+        except ValueError as xcpt:
+            status = getattr(response, "status_code", 0)
+            excerpt = text.strip()[:200]
+
+            err_msg_lines = ["The AWS service answered with a body that is "
+                             "not JSON."]
+            err_msg_lines.append("OPERATION: {}".format(operation))
+            err_msg_lines.append("URL: {}".format(self._endpoint))
+            err_msg_lines.append("STATUS: {}".format(status))
+            err_msg_lines.append("BODY: {}".format(excerpt))
+            err_msg = os.linesep.join(err_msg_lines)
+
+            raise ClientError(err_msg, code="NonJsonResponseBody",
+                              status=status, detail=excerpt,
+                              body=text) from xcpt
 
         if isinstance(decoded, dict) is False:
             rtnval = {"Value": decoded}

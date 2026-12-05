@@ -32,6 +32,16 @@
     irregular cases are named explicitly in :data:`NAME_OVERRIDES` rather than
     left to the rule, because a wrong guess here is silent.
 
+    The mechanical rule cannot be right everywhere, in either direction: the
+    name a member has on the wire depends on the shape it belongs to.  An
+    instance's ``<instanceState>`` is read as ``State`` and a volume's
+    ``<status>`` as ``State``; ``Filters`` is sent as ``Filter.N`` and a
+    network interface's ``Groups`` as ``SecurityGroupId.N``.  For those,
+    :func:`rename_request_members` and :func:`decode_shaped_response` take
+    per-shape name tables (:mod:`ccai.restclient.aws.ec2names`, generated
+    from the EC2 service model) and fall back to the mechanical rule only for
+    what the tables do not cover.
+
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
 
@@ -42,7 +52,17 @@ __credits__ = []
 
 import xml.etree.ElementTree as ElementTree
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+
+# A per-shape member table: structure shape name -> {key: (name, shape of the
+# value)}.  On the request side the key is the member name and the name is
+# the wire name; on the response side the key is the wire name and the name
+# is the member name.
+MemberTables = Dict[str, Dict[str, Tuple[str, Optional[str]]]]
+
+# A list table: list shape name -> shape of its items.
+ListTables = Dict[str, Optional[str]]
 
 
 # Elements whose modelled name the mechanical rule gets wrong.  Keyed by the
@@ -71,6 +91,24 @@ NAME_OVERRIDES = {
     "subnetset": "Subnets",
     "vpcset": "Vpcs",
 }
+
+# List members whose wire name does not end in ``Set`` and is not in
+# NAME_OVERRIDES.  An EMPTY one has no ``<item>`` children to detect it by, so
+# the name has to say it is a list.  Keyed by the wire name, lowercase; the
+# modelled name still follows the mechanical rule.
+LIST_MEMBERS = (
+    "groups",
+    "ipv6ranges",
+    "prefixlistids",
+    "productcodes",
+)
+
+# Collections whose entries carry free text (tag keys and values): nothing
+# inside them is coerced, so a tag whose value is "true" stays the string
+# "true".  Keyed by the wire name, lowercase.
+FREE_TEXT_COLLECTIONS = (
+    "tagset",
+)
 
 # Values EC2 renders as XML text but callers read as booleans.
 BOOLEAN_TEXT = {"true": True, "false": False}
@@ -262,15 +300,22 @@ def is_collection_tag(wire_name: str) -> bool:
         rtnval = True
         return rtnval
 
+    if wire_name.lower() in LIST_MEMBERS:
+        rtnval = True
+        return rtnval
+
     rtnval = False
     return rtnval
 
 
-def decode_element(element: Any) -> Any:
+def decode_element(element: Any, *, coerce_booleans: bool = True) -> Any:
     """
         Decode one XML element into modelled data.
 
         :param element: The element.
+        :param coerce_booleans: Whether ``true``/``false`` leaf text becomes
+            a bool.  Turned off below a free-text collection such as a tag
+            set, whose values are strings whatever they spell.
 
         :returns: A dict, a list, or a scalar.
     """
@@ -282,17 +327,25 @@ def decode_element(element: Any) -> Any:
             if is_collection_tag(strip_namespace(element.tag)) is True:
                 rtnval: Any = []
                 return rtnval
+        if coerce_booleans is False:
+            rtnval = "" if text is None else text.strip()
+            return rtnval
         rtnval = _coerce_text(text)
         return rtnval
 
+    child_coerce = coerce_booleans
+    if strip_namespace(element.tag).lower() in FREE_TEXT_COLLECTIONS:
+        child_coerce = False
+
     if _is_list_container(element) is True:
-        rtnval = [decode_element(child) for child in children]
+        rtnval = [decode_element(child, coerce_booleans=child_coerce)
+                  for child in children]
         return rtnval
 
     decoded: Dict[str, Any] = {}
     for child in children:
         name = modeled_name(strip_namespace(child.tag))
-        value = decode_element(child)
+        value = decode_element(child, coerce_booleans=child_coerce)
 
         if name in decoded:
             # A repeated element without a Set wrapper still has to become a
@@ -330,6 +383,180 @@ def decode_response(xml_text: str) -> Dict[str, Any]:
         return rtnval
 
     rtnval = decoded
+    return rtnval
+
+
+def decode_shaped_element(element: Any, shape: Optional[str], *,
+                          members: MemberTables, lists: ListTables,
+                          coerce_booleans: bool = True) -> Any:
+    """
+        Decode one XML element whose shape the service model names.
+
+        The member names come from the shape's table, keyed by the wire name,
+        so the same wire name decodes differently under different parents.
+        A child element the table does not list is not dropped: it is decoded
+        by the mechanical rule of :func:`decode_element`.
+
+        :param element: The element.
+        :param shape: The element's shape name, or None for a scalar.
+        :param members: The response member tables.
+        :param lists: The response list tables.
+        :param coerce_booleans: Whether ``true``/``false`` leaf text becomes
+            a bool; see :func:`decode_element`.
+
+        :returns: A dict for a structure, a list for a list, or a scalar.
+    """
+    children = list(element)
+
+    child_coerce = coerce_booleans
+    if strip_namespace(element.tag).lower() in FREE_TEXT_COLLECTIONS:
+        child_coerce = False
+
+    if shape is not None and shape in lists:
+        # Every child of a modelled list is an entry, so an empty one is []
+        # without its name having to say so.
+        item_shape = lists[shape]
+        rtnval: Any = [
+            decode_shaped_element(child, item_shape, members=members,
+                                  lists=lists, coerce_booleans=child_coerce)
+            for child in children]
+        return rtnval
+
+    table = None
+    if shape is not None:
+        table = members.get(shape, None)
+
+    if table is None:
+        if shape is not None or len(children) > 0:
+            # The tables do not know this shape, or the model calls the
+            # element a scalar while the wire carries structure: decode what
+            # is there by the mechanical rule.
+            rtnval = decode_element(element, coerce_booleans=coerce_booleans)
+            return rtnval
+        # A modelled scalar.  Its name plays no part: an empty one is "",
+        # whatever the name looks like.
+        if coerce_booleans is False:
+            rtnval = "" if element.text is None else element.text.strip()
+            return rtnval
+        rtnval = _coerce_text(element.text)
+        return rtnval
+
+    decoded: Dict[str, Any] = {}
+    for child in children:
+        wire_name = strip_namespace(child.tag)
+
+        entry = table.get(wire_name, None)
+        if entry is None:
+            name = modeled_name(wire_name)
+            value = decode_element(child, coerce_booleans=child_coerce)
+        else:
+            name, child_shape = entry
+            value = decode_shaped_element(child, child_shape,
+                                          members=members, lists=lists,
+                                          coerce_booleans=child_coerce)
+
+        if name in decoded:
+            # A repeated element still has to become a list, or every
+            # occurrence but the last would be dropped.
+            existing = decoded[name]
+            if isinstance(existing, list) is True:
+                existing.append(value)
+            else:
+                decoded[name] = [existing, value]
+            continue
+
+        decoded[name] = value
+
+    rtnval = decoded
+    return rtnval
+
+
+def decode_shaped_response(xml_text: str, shape: str, *,
+                           members: MemberTables,
+                           lists: ListTables) -> Dict[str, Any]:
+    """
+        Decode an EC2 Query-protocol response body by its modelled shape.
+
+        :param xml_text: The XML body.
+        :param shape: The name of the operation's response shape.
+        :param members: The response member tables.
+        :param lists: The response list tables.
+
+        :returns: The modelled response dict, empty when the body is empty.
+    """
+    if xml_text is None or len(xml_text.strip()) == 0:
+        rtnval: Dict[str, Any] = {}
+        return rtnval
+
+    root = ElementTree.fromstring(xml_text)
+
+    decoded = decode_shaped_element(root, shape, members=members, lists=lists)
+    if isinstance(decoded, dict) is False:
+        rtnval = {"Value": decoded}
+        return rtnval
+
+    rtnval = decoded
+    return rtnval
+
+
+def rename_request_members(value: Any, shape: Optional[str], *,
+                           members: MemberTables,
+                           lists: ListTables) -> Any:
+    """
+        Rename the members of a request structure to their wire names.
+
+        The result is meant for :func:`flatten_params`, which then only has
+        to join the names: ``{"Filters": [{"Name": n, "Values": [v]}]}``
+        becomes ``{"Filter": [{"Name": n, "Value": [v]}]}`` and so flattens
+        to ``Filter.1.Name`` / ``Filter.1.Value.1``.
+
+        A member the shape's table does not list keeps the name the caller
+        gave it, and the caller's structure is not modified.
+
+        :param value: The request value, in botocore spelling.
+        :param shape: The value's shape name, or None when nothing at or
+            below it is renamed.
+        :param members: The request member tables.
+        :param lists: The request list tables.
+
+        :returns: The value with its members renamed.
+    """
+    if shape is None:
+        rtnval = value
+        return rtnval
+
+    if isinstance(value, dict) is True:
+        table = members.get(shape, None)
+        if table is None:
+            rtnval = value
+            return rtnval
+
+        renamed: Dict[str, Any] = {}
+        for name, item in value.items():
+            entry = table.get(name, None)
+            if entry is None:
+                renamed[name] = item
+                continue
+
+            wire_name, item_shape = entry
+            renamed[wire_name] = rename_request_members(
+                item, item_shape, members=members, lists=lists)
+
+        rtnval = renamed
+        return rtnval
+
+    if isinstance(value, (list, tuple)) is True:
+        if shape not in lists:
+            rtnval = value
+            return rtnval
+
+        item_shape = lists[shape]
+        rtnval = [rename_request_members(item, item_shape, members=members,
+                                         lists=lists)
+                  for item in value]
+        return rtnval
+
+    rtnval = value
     return rtnval
 
 

@@ -16,6 +16,8 @@ import urllib.parse
 
 from typing import Any, Dict, List, Optional
 
+import requests
+
 from ccai import testbase
 
 from ccai.restclient.aws.awserror import ClientError
@@ -23,6 +25,7 @@ from ccai.restclient.aws.awstransport import (
     AwsTransport, endpoint_for, signing_region_for
 )
 from ccai.restclient.aws.serviceclients import build_clients
+from ccai.restclient.base.awssigv4 import canonical_query_string
 
 
 REGION = "us-east-2"
@@ -159,9 +162,11 @@ def test_ec2_filters_are_flattened_one_indexed():
     clients["ec2"].describe_vpcs(
         Filters=[{"Name": "tag:owner", "Values": ["ccai"]}])
 
+    # The wire names, not the botocore keyword names: EC2 defines Filter.N
+    # and Value.M, and knows no parameter called Filters (MYT-171, D36).
     body = urllib.parse.parse_qs(session.calls[0]["body"].decode("utf-8"))
-    assert body["Filters.1.Name"] == ["tag:owner"]
-    assert body["Filters.1.Values.1"] == ["ccai"]
+    assert body["Filter.1.Name"] == ["tag:owner"]
+    assert body["Filter.1.Value.1"] == ["ccai"]
     return
 
 
@@ -193,6 +198,260 @@ def test_ec2_errors_carry_the_botocore_response_shape():
     # Consumer code reads xcpt.response["Error"]["Code"].
     assert caught.value.response["Error"]["Code"] == "InvalidVpcID.NotFound"
     assert caught.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    return
+
+
+# ----------------------------------------------------------------------
+# EC2 request names are the wire names (MYT-171)
+# ----------------------------------------------------------------------
+
+def _ec2_request_body(session) -> Dict[str, List[str]]:
+    rtnval = urllib.parse.parse_qs(session.calls[0]["body"].decode("utf-8"))
+    return rtnval
+
+
+def test_myt171_filters_and_ids_use_wire_names():
+    clients, session = _clients()
+    session.queue(FakeResponse(text="<DescribeVpcsResponse><vpcSet/>"
+                                    "</DescribeVpcsResponse>"))
+
+    clients["ec2"].describe_vpcs(
+        Filters=[{"Name": "tag:Name", "Values": ["a", "b"]}],
+        VpcIds=["vpc-1"])
+
+    body = _ec2_request_body(session)
+    assert body.get("Filter.1.Name") == ["tag:Name"]
+    assert body.get("Filter.1.Value.1") == ["a"]
+    assert body.get("Filter.1.Value.2") == ["b"]
+    assert body.get("VpcId.1") == ["vpc-1"]
+    assert "Filters.1.Name" not in body
+    assert "VpcIds.1" not in body
+    return
+
+
+def test_myt171_tag_specifications_use_wire_names():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<CreateVpcResponse><vpc><vpcId>vpc-1</vpcId></vpc>"
+        "</CreateVpcResponse>")))
+
+    result = clients["ec2"].create_vpc(
+        CidrBlock="10.0.0.0/16",
+        TagSpecifications=[{"ResourceType": "vpc",
+                            "Tags": [{"Key": "Name", "Value": "a"}]}])
+
+    body = _ec2_request_body(session)
+    assert body.get("CidrBlock") == ["10.0.0.0/16"]
+    assert body.get("TagSpecification.1.ResourceType") == ["vpc"]
+    assert body.get("TagSpecification.1.Tag.1.Key") == ["Name"]
+    assert body.get("TagSpecification.1.Tag.1.Value") == ["a"]
+    assert "TagSpecifications.1.ResourceType" not in body
+    assert result["Vpc"]["VpcId"] == "vpc-1"
+    return
+
+
+def test_myt171_run_instances_names_depend_on_the_parent_shape():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<RunInstancesResponse><instancesSet><item>"
+        "<instanceId>i-1</instanceId></item></instancesSet>"
+        "</RunInstancesResponse>")))
+
+    caller_kwargs = {
+        "ImageId": "ami-1",
+        "MinCount": 1,
+        "MaxCount": 1,
+        "SecurityGroupIds": ["sg-1", "sg-2"],
+        "BlockDeviceMappings": [{"DeviceName": "/dev/sda1",
+                                 "Ebs": {"VolumeSize": 80}}],
+        "NetworkInterfaces": [{"DeviceIndex": 0, "SubnetId": "subnet-1",
+                               "Groups": ["sg-3"]}],
+    }
+
+    result = clients["ec2"].run_instances(**caller_kwargs)
+
+    body = _ec2_request_body(session)
+    assert body.get("ImageId") == ["ami-1"]
+    assert body.get("MinCount") == ["1"]
+    assert body.get("SecurityGroupId.1") == ["sg-1"]
+    assert body.get("SecurityGroupId.2") == ["sg-2"]
+    assert body.get("BlockDeviceMapping.1.DeviceName") == ["/dev/sda1"]
+    assert body.get("BlockDeviceMapping.1.Ebs.VolumeSize") == ["80"]
+    assert body.get("NetworkInterface.1.DeviceIndex") == ["0"]
+    assert body.get("NetworkInterface.1.SubnetId") == ["subnet-1"]
+    # The same member name has a different wire name under another parent:
+    # an interface's Groups are sent as SecurityGroupId.
+    assert body.get("NetworkInterface.1.SecurityGroupId.1") == ["sg-3"]
+    assert "NetworkInterfaces.1.Groups.1" not in body
+    # The caller's structure is renamed in a copy, not in place.
+    assert "Groups" in caller_kwargs["NetworkInterfaces"][0]
+    assert result["Instances"][0]["InstanceId"] == "i-1"
+    return
+
+
+def test_myt171_scalar_members_can_be_renamed_too():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<CreateSecurityGroupResponse><groupId>sg-1</groupId>"
+        "</CreateSecurityGroupResponse>")))
+
+    result = clients["ec2"].create_security_group(
+        GroupName="web", Description="web servers", VpcId="vpc-1")
+
+    body = _ec2_request_body(session)
+    assert body.get("GroupName") == ["web"]
+    assert body.get("GroupDescription") == ["web servers"]
+    assert "Description" not in body
+    assert result["GroupId"] == "sg-1"
+    return
+
+
+def test_ec2_action_without_a_name_table_is_sent_as_spelled():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<FrobnicateWidgetsResponse><widgetSet><item>"
+        "<widgetId>w-1</widgetId></item></widgetSet>"
+        "</FrobnicateWidgetsResponse>")))
+
+    result = clients["ec2"].frobnicate_widgets(WidgetIds=["w-1"])
+
+    # An action the generated tables do not list is still callable; its
+    # names follow the caller's spelling and the mechanical decoding rule.
+    body = _ec2_request_body(session)
+    assert body["Action"] == ["FrobnicateWidgets"]
+    assert body["WidgetIds.1"] == ["w-1"]
+    assert result["Widgets"][0]["WidgetId"] == "w-1"
+    return
+
+
+# ----------------------------------------------------------------------
+# EC2 response names are the botocore member names (MYT-093)
+# ----------------------------------------------------------------------
+
+EC2_NS = 'xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"'
+
+
+DESCRIBE_INSTANCES = """<?xml version="1.0" encoding="UTF-8"?>
+<DescribeInstancesResponse {ns}>
+  <requestId>req-1</requestId>
+  <reservationSet><item><reservationId>r-1</reservationId>
+    <groupSet/>
+    <instancesSet><item>
+      <instanceId>i-111</instanceId>
+      <instanceState><code>16</code><name>running</name></instanceState>
+      <privateIpAddress>10.0.0.5</privateIpAddress>
+      <ipAddress>1.2.3.4</ipAddress>
+      <dnsName>ec2-1-2-3-4.compute-1.amazonaws.com</dnsName>
+      <ebsOptimized>false</ebsOptimized>
+      <placement><availabilityZone>us-east-1a</availabilityZone></placement>
+      <groupSet><item><groupId>sg-1</groupId><groupName>a</groupName></item></groupSet>
+      <productCodes/>
+      <tagSet><item><key>managed</key><value>true</value></item>
+              <item><key>Name</key><value>False</value></item></tagSet>
+    </item></instancesSet>
+  </item></reservationSet>
+</DescribeInstancesResponse>""".format(ns=EC2_NS)
+
+
+DESCRIBE_VOLUMES = """<?xml version="1.0" encoding="UTF-8"?>
+<DescribeVolumesResponse {ns}>
+  <volumeSet><item>
+    <volumeId>vol-1</volumeId><size>80</size><status>in-use</status>
+    <attachmentSet><item><volumeId>vol-1</volumeId><instanceId>i-111</instanceId>
+      <status>attached</status></item></attachmentSet>
+  </item></volumeSet>
+</DescribeVolumesResponse>""".format(ns=EC2_NS)
+
+
+DESCRIBE_SECURITY_GROUPS = """<?xml version="1.0" encoding="UTF-8"?>
+<DescribeSecurityGroupsResponse {ns}>
+  <securityGroupInfo><item>
+    <groupId>sg-1</groupId><groupDescription>web</groupDescription>
+    <ipPermissions><item>
+      <ipProtocol>tcp</ipProtocol><fromPort>22</fromPort><toPort>22</toPort>
+      <groups/>
+      <ipRanges><item><cidrIp>0.0.0.0/0</cidrIp></item></ipRanges>
+      <ipv6Ranges/>
+      <prefixListIds/>
+    </item></ipPermissions>
+  </item></securityGroupInfo>
+</DescribeSecurityGroupsResponse>""".format(ns=EC2_NS)
+
+
+def test_myt093_instance_members_use_botocore_names():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=DESCRIBE_INSTANCES))
+
+    decoded = clients["ec2"].describe_instances()
+
+    instance = decoded["Reservations"][0]["Instances"][0]
+    assert instance.get("State", {}).get("Name") == "running"
+    assert instance.get("PublicIpAddress") == "1.2.3.4"
+    assert instance.get("PublicDnsName") == \
+        "ec2-1-2-3-4.compute-1.amazonaws.com"
+    assert instance.get("SecurityGroups", [{}])[0].get("GroupId") == "sg-1"
+    # The wire names' own spellings are gone, not kept alongside.
+    assert "InstanceState" not in instance
+    assert "IpAddress" not in instance
+    assert "DnsName" not in instance
+    assert "Groups" not in instance
+    # A reservation's <groupSet> is still 'Groups': the name depends on the
+    # parent shape, which a table keyed by the wire name alone cannot say.
+    assert decoded["Reservations"][0]["Groups"] == []
+    return
+
+
+def test_myt093_members_the_rule_already_named_are_unchanged():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=DESCRIBE_INSTANCES))
+
+    decoded = clients["ec2"].describe_instances()
+
+    instance = decoded["Reservations"][0]["Instances"][0]
+    assert instance["InstanceId"] == "i-111"
+    assert instance["PrivateIpAddress"] == "10.0.0.5"
+    assert instance["Placement"] == {"AvailabilityZone": "us-east-1a"}
+    assert instance["EbsOptimized"] is False
+    assert instance["ProductCodes"] == []
+    # Tag values stay strings on this path too (MYT-435).
+    values = {tag["Key"]: tag["Value"] for tag in instance["Tags"]}
+    assert values == {"managed": "true", "Name": "False"}
+    # An element the response shape does not model is kept, under its
+    # mechanical name.
+    assert decoded["RequestId"] == "req-1"
+    return
+
+
+def test_myt093_volume_and_attachment_status_is_state():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=DESCRIBE_VOLUMES))
+
+    decoded = clients["ec2"].describe_volumes()
+
+    volume = decoded["Volumes"][0]
+    assert volume.get("State") == "in-use"
+    assert volume["Attachments"][0].get("State") == "attached"
+    assert "Status" not in volume
+    assert "Status" not in volume["Attachments"][0]
+    assert volume["Size"] == "80"
+    return
+
+
+def test_myt093_security_group_description():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=DESCRIBE_SECURITY_GROUPS))
+
+    decoded = clients["ec2"].describe_security_groups()
+
+    group = decoded["SecurityGroups"][0]
+    assert group.get("Description") == "web"
+    permission = group["IpPermissions"][0]
+    # botocore names <groups> inside an IpPermission 'UserIdGroupPairs'.
+    assert permission.get("UserIdGroupPairs") == []
+    assert "Groups" not in permission
+    assert permission["IpRanges"] == [{"CidrIp": "0.0.0.0/0"}]
+    assert permission["Ipv6Ranges"] == []
+    assert permission["PrefixListIds"] == []
     return
 
 
@@ -404,4 +663,129 @@ def test_none_valued_json_parameters_are_dropped():
     clients["ssm"].get_parameter(Name="/p", WithDecryption=None)
 
     assert json.loads(session.calls[0]["body"]) == {"Name": "/p"}
+    return
+
+
+def _zones_page(ids: List[str], next_marker: Optional[str]) -> str:
+    zones = "".join(
+        "<HostedZone><Id>/hostedzone/{0}</Id><Name>{0}.example.</Name>"
+        "</HostedZone>".format(zone_id) for zone_id in ids)
+    truncated = "true" if next_marker is not None else "false"
+    marker = "" if next_marker is None else \
+        "<NextMarker>{}</NextMarker>".format(next_marker)
+    rtnval = ('<ListHostedZonesResponse xmlns="https://route53.amazonaws.com/'
+              'doc/2013-04-01/"><HostedZones>{}</HostedZones>'
+              "<IsTruncated>{}</IsTruncated>{}<MaxItems>100</MaxItems>"
+              "</ListHostedZonesResponse>".format(zones, truncated, marker))
+    return rtnval
+
+
+def test_myt869_list_hosted_zones_follows_next_marker():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_zones_page(["Z1", "Z2"], "Z3")))
+    session.queue(FakeResponse(text=_zones_page(["Z3"], None)))
+
+    result = clients["route53"].list_hosted_zones()
+
+    ids = [zone["Id"] for zone in result["HostedZones"]]
+    # Route53 answers at most 100 zones per call; a zone on a later page
+    # must not read as absent.
+    assert ids == ["/hostedzone/Z1", "/hostedzone/Z2", "/hostedzone/Z3"]
+    assert session.calls[0]["params"] == {}
+    assert session.calls[1]["params"] == {"marker": "Z3"}
+    return
+
+
+def test_myt869_truncated_page_without_a_new_marker_raises():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_zones_page(["Z1"], "Z2")))
+    session.queue(FakeResponse(text=_zones_page(["Z2"], "Z2")))
+
+    with testbase.raises(ClientError) as caught:
+        clients["route53"].list_hosted_zones()
+
+    assert caught.value.code == "InvalidPagination"
+    assert len(session.calls) == 2
+    return
+
+
+def test_list_hosted_zones_with_no_zones_is_empty():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_zones_page([], None)))
+
+    result = clients["route53"].list_hosted_zones()
+
+    assert result["HostedZones"] == []
+    return
+
+
+# ----------------------------------------------------------------------
+# non-JSON success bodies (MYT-782)
+# ----------------------------------------------------------------------
+
+def test_myt782_non_json_success_body_is_an_error():
+    clients, session = _clients()
+    session.queue(FakeResponse(
+        text="<html><body>Proxy maintenance page</body></html>"))
+
+    with testbase.raises(ClientError) as caught:
+        clients["ssm"].get_parameter(Name="/p")
+
+    # An intercepting proxy's 200 page must not read as an empty answer.
+    assert caught.value.code == "NonJsonResponseBody"
+    assert caught.value.status == 200
+    assert "Proxy maintenance page" in caught.value.body
+    return
+
+
+def test_empty_json_success_body_is_still_an_empty_dict():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=""))
+
+    result = clients["ssm"].delete_parameter(Name="/p")
+
+    assert result == {}
+    return
+
+
+# ----------------------------------------------------------------------
+# the query that is signed is the query that is sent (MYT-774, D14)
+# ----------------------------------------------------------------------
+
+class PreparingSession(FakeSession):
+    """
+        Records the URL ``requests`` would put on the wire for each call.
+        Prepares the request only; nothing is sent.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prepared_urls: List[str] = []
+
+    def request(self, method: str, url: str, params=None, data=None,
+                headers=None, timeout=None) -> FakeResponse:
+        prepared = requests.Request(method, url, params=params, data=data,
+                                    headers=headers).prepare()
+        self.prepared_urls.append(prepared.url)
+        rtnval = super().request(method, url, params=params, data=data,
+                                 headers=headers, timeout=timeout)
+        return rtnval
+
+
+def test_myt774_none_valued_param_is_sent_as_signed():
+    session = PreparingSession()
+    transport = AwsTransport(access_key="AKIDEXAMPLE", secret_key="secret",
+                             region=REGION, session=session)
+
+    transport.send(service="s3", method="GET",
+                   url="https://s3.us-east-2.amazonaws.com/bkt-a",
+                   params={"acl": None, "tagging": ""})
+
+    # The signer canonicalises None as 'acl='; the wire must carry it too,
+    # or the request no longer matches its signature.
+    signed = canonical_query_string({"acl": None, "tagging": ""})
+    sent = urllib.parse.urlsplit(session.prepared_urls[0]).query
+    sent_canonical = "&".join(sorted(sent.split("&")))
+    assert sent_canonical == signed, (sent, signed)
+    assert session.calls[0]["params"] == {"acl": "", "tagging": ""}
     return
