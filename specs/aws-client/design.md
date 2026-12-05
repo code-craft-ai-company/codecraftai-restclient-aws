@@ -53,7 +53,9 @@ which is the part with real cryptographic risk.
 source/packages/ccai/restclient/aws/
 ├── __init__.py
 ├── awstransport.py     # AwsTransport, endpoint_for, signing_region_for
-├── querycodec.py       # flatten_params, decode_response, modeled_name
+├── querycodec.py       # flatten_params, decode_response, modeled_name,
+│                       # rename_request_members, decode_shaped_response
+├── ec2names.py         # GENERATED per-shape EC2 name tables (do not edit)
 ├── serviceclients.py   # Ec2Client, S3Client, Route53Client, Ssm/Fsx, build_clients
 └── awserror.py         # ClientError
 ```
@@ -78,6 +80,21 @@ explicitly in `NAME_OVERRIDES`. Guessing is not acceptable here because the
 failure is silent: a mis-mapped collection decodes to an empty list, which
 reads as "no such resource" and drives a duplicate create or a teardown that
 walks past live infrastructure.
+
+**Names that depend on the parent come from the service model.** The
+mechanical rule and a table keyed by the wire name cannot say that
+`<groupSet>` is `SecurityGroups` on an instance and `Groups` on a
+reservation, that a volume's `<status>` is `State`, or that `Filters` is sent
+as `Filter.N` and a network interface's `Groups` as `SecurityGroupId.N`. For
+the EC2 actions the provisioning venue calls, `Ec2Client.call` therefore
+renames both directions from per-shape tables in `ec2names.py`. That module
+is generated once by `development/generate-ec2-names` from a pinned botocore
+EC2 model and committed; its header names the botocore version, the model
+file and its sha256, and carries botocore's Apache-2.0 notice. botocore is
+not a dependency and is never imported: the generator reads the model's JSON
+with the standard library. An action outside the tables keeps the mechanical
+rule (response) and the caller's spelling (request); to cover it, add it to
+the generator's `USED_OPERATIONS` and regenerate.
 
 **Empty collections decode as `[]`, not `""`.** An empty `<vpcSet/>` has no
 children to inspect structurally, so `is_collection_tag` decides from the

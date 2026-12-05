@@ -47,6 +47,10 @@ accepts it without a vendor SDK in the dependency tree.
    against `/ssm/aws4_request`.
 4. WHEN the caller supplies a `session_token` THE SYSTEM SHALL pass it to the
    signer so that temporary credentials are usable.
+5. THE SYSTEM SHALL send exactly the query it signed: a `None` query value
+   (a valueless sub-resource such as `?acl`) SHALL be sent as `name=`, which
+   is how the signer canonicalises it, and the signer and the session SHALL
+   receive the same mapping (MYT-774, D14).
 
 ### Requirement 2: Resolve Endpoints and Signing Regions per Service
 
@@ -83,9 +87,30 @@ existing consumer code works unchanged.
    without adding a stub.
 3. WHEN the caller passes a nested structure such as
    `Filters=[{"Name": ..., "Values": [...]}]` THE SYSTEM SHALL flatten it into
-   one-indexed dotted parameters (`Filters.1.Name`, `Filters.1.Values.1`).
+   one-indexed dotted parameters under the EC2 WIRE names, which are not the
+   botocore keyword names: `Filter.1.Name`, `Filter.1.Value.1`,
+   `InstanceId.1`, `TagSpecification.1.Tag.1.Key`. The wire name of a member
+   depends on the shape it belongs to (a network interface's `Groups` is sent
+   as `SecurityGroupId.N`), so the names SHALL come from the per-shape tables
+   in `ec2names`, applied in `Ec2Client.call`; the generic `flatten_params`
+   helper only joins the names it is given (MYT-171, D36).
 4. WHEN a response is received THE SYSTEM SHALL decode the XML into the
    modelled dict shape callers read, e.g. `result["Vpcs"][0]["VpcId"]`.
+5. WHEN the response of an action listed in `ec2names` is decoded THE SYSTEM
+   SHALL name each member by the botocore member name of the shape it belongs
+   to, e.g. an instance's `<instanceState>` as `State`, `<ipAddress>` as
+   `PublicIpAddress` and `<groupSet>` as `SecurityGroups`, a volume's
+   `<status>` as `State`. An element the shape does not list SHALL be kept
+   under the mechanical name of Requirement 4, and a listed member that
+   arrives empty SHALL decode by its shape: `[]` for a list, `{}` for a
+   structure, `""` for a scalar (MYT-093, D36).
+6. THE SYSTEM SHALL take the `ec2names` tables from a generated, committed
+   module whose header names the botocore version and model file it was
+   generated from and carries botocore's Apache-2.0 notice; they are
+   regenerated with `development/generate-ec2-names`. WHEN an action is not
+   listed in the tables THE SYSTEM SHALL still send it (criterion 2), with the
+   parameter names as the caller spelled them and the response named by
+   Requirement 4.
 
 ### Requirement 4: Map Query-Protocol Wire Names to Modelled Names
 
@@ -103,7 +128,10 @@ teardown walks past live infrastructure and reports success.
 3. WHEN an element carries an XML namespace THE SYSTEM SHALL strip it before
    mapping, so that namespaced and un-namespaced bodies decode alike.
 4. WHEN an element is EMPTY and its name denotes a collection THE SYSTEM SHALL
-   decode it as `[]` and never as `""`.
+   decode it as `[]` and never as `""`. A name denotes a collection when it
+   ends in `Set`, is in `NAME_OVERRIDES`, or is a list member without the
+   suffix named in `LIST_MEMBERS` (`groups`, `ipv6Ranges`, `prefixListIds`,
+   `productCodes`) (MYT-772).
 
 ### Requirement 5: Detect Repetition Structurally in Both XML Dialects
 
@@ -125,7 +153,9 @@ rather than collapsing into a single object.
 4. WHEN a named element repeats without a wrapper THE SYSTEM SHALL accumulate
    the occurrences into a list rather than dropping all but the last.
 5. WHEN element text is `true` or `false` THE SYSTEM SHALL decode it as a
-   Python bool.
+   Python bool, EXCEPT inside a free-text collection named in
+   `FREE_TEXT_COLLECTIONS` (`tagSet`), whose keys and values stay strings
+   whatever they spell (MYT-435).
 
 ### Requirement 6: Provide the S3 Bucket-Level Surface
 
@@ -157,7 +187,11 @@ enumeration and atomic record changes.
 
 1. WHEN the caller invokes `list_hosted_zones` THE SYSTEM SHALL GET the
    `2013-04-01` hosted-zone path and return a dict carrying `HostedZones`,
-   normalising a single-zone response into a list.
+   normalising a single-zone response into a list and an empty one into `[]`.
+   WHILE a page is marked `IsTruncated` THE SYSTEM SHALL request the next page
+   with `marker=<NextMarker>` and concatenate the zones; a truncated page
+   without a new `NextMarker` SHALL raise `ClientError` with code
+   `InvalidPagination` (MYT-869).
 2. WHEN the caller invokes `change_resource_record_sets` with a
    `HostedZoneId` carrying a `/hostedzone/` prefix THE SYSTEM SHALL strip the
    prefix so the composed path is not doubled.
@@ -180,8 +214,11 @@ want the JSON services callable by their botocore names.
    `AWSSimbaAPIService_v20180301` for FSx.
 3. WHEN a keyword argument is `None` THE SYSTEM SHALL drop it from the request
    payload rather than sending a null.
-4. WHEN the response body is empty or not decodable as JSON THE SYSTEM SHALL
-   return an empty dict rather than raising.
+4. WHEN the response body is empty THE SYSTEM SHALL return an empty dict.
+   WHEN a success response carries a non-empty body that is not JSON (an
+   intercepting proxy's page, a truncated body) THE SYSTEM SHALL raise
+   `ClientError` with code `NonJsonResponseBody`, the status and the raw body,
+   because an empty result would read as "no resources" (MYT-782).
 
 ### Requirement 9: Report Errors in the botocore Envelope
 

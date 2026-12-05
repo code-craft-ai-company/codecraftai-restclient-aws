@@ -149,7 +149,9 @@ class AwsTransport:
             :param service: The service name, which scopes the signature.
             :param method: The HTTP method.
             :param url: The absolute URL.
-            :param params: Query parameters, which are signed.
+            :param params: Query parameters, which are signed.  A ``None``
+                value names a valueless sub-resource (``?acl``) and is sent
+                as ``name=``, exactly as it is signed.
             :param body: The request body.
             :param headers: Any caller headers, which are signed.
             :param timeout_seconds: Optional per-request timeout override.
@@ -158,14 +160,22 @@ class AwsTransport:
         """
         signer = self.signer_for(service=service)
 
-        signed = signer.sign(method=method, url=url, params=params,
+        # The signer canonicalises a None value as 'name=', while requests
+        # silently drops a None-valued parameter from the URL; the request
+        # would then not match its signature.  Send '' instead, and give the
+        # signer and the session the very same mapping.
+        wire_params: Dict[str, Any] = {}
+        for name, value in (params or {}).items():
+            wire_params[name] = "" if value is None else value
+
+        signed = signer.sign(method=method, url=url, params=wire_params,
                              headers=headers, body=body)
 
         timeout = timeout_seconds
         if timeout is None:
             timeout = self._timeout_seconds
 
-        rtnval = self._session.request(method, url, params=params or {},
+        rtnval = self._session.request(method, url, params=wire_params,
                                        data=body, headers=signed,
                                        timeout=timeout)
         return rtnval

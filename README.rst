@@ -42,9 +42,10 @@ Two details worth recording:
   indexes, appends or type checks it.
 
 Requests flatten the other way, into the Query protocol's dotted parameters
-(``Filters.1.Values.1``).  Those lists are ONE-indexed; EC2 answers a
-zero-indexed list with a confusing "missing parameter" rather than an index
-error.
+(``Filter.1.Value.1`` for ``Filters=[{"Values": [...]}]``: the wire names,
+which come from the generated per-shape tables in ``ec2names``).  Those lists
+are ONE-indexed; EC2 answers a zero-indexed list with a confusing "missing
+parameter" rather than an index error.
 
 Signing comes from ``ccai.restclient.base.awssigv4``, already tested
 against AWS's published example.

@@ -22,7 +22,8 @@ __credits__ = []
 from ccai import testbase
 
 from ccai.restclient.aws.querycodec import (
-    decode_response, flatten_params, modeled_name, strip_namespace
+    decode_response, decode_shaped_response, flatten_params, modeled_name,
+    rename_request_members, strip_namespace
 )
 
 
@@ -434,4 +435,244 @@ def test_singleton_named_repetition_still_decodes_as_a_list():
     # iterates the result.
     assert isinstance(zones, list) is True
     assert len(zones) == 1
+    return
+
+
+# ----------------------------------------------------------------------
+# free-text collections and empty list members
+# ----------------------------------------------------------------------
+
+def test_myt435_tag_values_are_not_coerced_to_bool():
+    """
+        Tag keys and values are free text: a tag whose value spells a boolean
+        must still compare equal to the string the caller wrote.
+    """
+    body = ("<DescribeInstancesResponse><reservationSet><item>"
+            "<instancesSet><item><instanceId>i-1</instanceId>"
+            "<ebsOptimized>false</ebsOptimized>"
+            "<tagSet><item><key>managed</key><value>true</value></item>"
+            "<item><key>Name</key><value>False</value></item></tagSet>"
+            "</item></instancesSet>"
+            "</item></reservationSet></DescribeInstancesResponse>")
+
+    instance = decode_response(body)["Reservations"][0]["Instances"][0]
+
+    values = {tag["Key"]: tag["Value"] for tag in instance["Tags"]}
+    assert values["managed"] == "true"
+    assert values["Name"] == "False"
+    # Members outside the tag set keep their boolean decoding.
+    assert instance["EbsOptimized"] is False
+    return
+
+
+def test_myt772_empty_non_set_lists_decode_as_lists():
+    body = ("<DescribeSecurityGroupsResponse><securityGroupInfo><item>"
+            "<groupId>sg-1</groupId><ipPermissions><item>"
+            "<ipProtocol>tcp</ipProtocol><fromPort>22</fromPort>"
+            "<groups/><ipRanges/><ipv6Ranges/><prefixListIds/>"
+            "</item></ipPermissions>"
+            "</item></securityGroupInfo></DescribeSecurityGroupsResponse>")
+
+    permission = decode_response(body)["SecurityGroups"][0][
+        "IpPermissions"][0]
+
+    # An empty element has no <item> children to show it is a list; decoding
+    # it as "" breaks the first caller that appends to or indexes it.
+    assert permission["Groups"] == []
+    assert permission["IpRanges"] == []
+    assert permission["Ipv6Ranges"] == []
+    assert permission["PrefixListIds"] == []
+    return
+
+
+def test_myt772_empty_product_codes_decode_as_a_list():
+    body = ("<DescribeImagesResponse><imagesSet><item>"
+            "<imageId>ami-1</imageId><productCodes/>"
+            "</item></imagesSet></DescribeImagesResponse>")
+
+    image = decode_response(body)["Images"][0]
+
+    assert image["ProductCodes"] == []
+    return
+
+
+# ----------------------------------------------------------------------
+# names that depend on the parent shape (MYT-093, MYT-171)
+# ----------------------------------------------------------------------
+
+# A hand-written miniature of the generated EC2 tables, so that these tests
+# exercise the codec and not the service model.
+
+MINI_RESPONSE_MEMBERS = {
+    "ListThingsResult": {
+        "thingSet": ("Things", "ThingList"),
+        "ownerSet": ("Owners", "OwnerList"),
+    },
+    "Thing": {
+        "thingId": ("ThingId", None),
+        "status": ("State", None),
+        "detail": ("Detail", "Detail"),
+        "aliasSet": ("Aliases", "AliasList"),
+        # A scalar whose wire name the mechanical rule takes for a list.
+        "blockDeviceMapping": ("Mapping", None),
+    },
+    "Detail": {
+        "status": ("Status", None),
+    },
+    "Owner": {
+        "status": ("OwnerStatus", None),
+    },
+}
+
+MINI_RESPONSE_LISTS = {
+    "ThingList": "Thing",
+    "OwnerList": "Owner",
+    "AliasList": None,
+}
+
+MINI_REQUEST_MEMBERS = {
+    "ListThingsRequest": {
+        "Filters": ("Filter", "FilterList"),
+        "ThingIds": ("ThingId", None),
+        "Options": ("Options", "Options"),
+    },
+    "Filter": {
+        "Values": ("Value", None),
+    },
+    "Options": {
+        "Groups": ("SecurityGroupId", None),
+    },
+}
+
+MINI_REQUEST_LISTS = {
+    "FilterList": "Filter",
+}
+
+
+def _decode_things(body):
+    rtnval = decode_shaped_response(body, "ListThingsResult",
+                                    members=MINI_RESPONSE_MEMBERS,
+                                    lists=MINI_RESPONSE_LISTS)
+    return rtnval
+
+
+def _rename_things(request, shape="ListThingsRequest"):
+    rtnval = rename_request_members(request, shape,
+                                    members=MINI_REQUEST_MEMBERS,
+                                    lists=MINI_REQUEST_LISTS)
+    return rtnval
+
+
+def test_myt093_same_wire_name_decodes_by_parent_shape():
+    body = ("<ListThingsResponse><thingSet><item>"
+            "<thingId>t-1</thingId><status>ready</status>"
+            "<detail><status>ok</status></detail>"
+            "<aliasSet><item>a</item><item>b</item></aliasSet>"
+            "</item></thingSet>"
+            "<ownerSet><item><status>active</status></item></ownerSet>"
+            "</ListThingsResponse>")
+
+    decoded = _decode_things(body)
+
+    # <status> is 'State' on a thing, 'Status' on its detail and
+    # 'OwnerStatus' on an owner: a table keyed by the wire name alone could
+    # give only one of them.
+    assert decoded["Things"] == [{"ThingId": "t-1", "State": "ready",
+                                  "Detail": {"Status": "ok"},
+                                  "Aliases": ["a", "b"]}]
+    assert decoded["Owners"] == [{"OwnerStatus": "active"}]
+    return
+
+
+def test_myt093_unlisted_elements_fall_back_to_the_mechanical_rule():
+    body = ("<ListThingsResponse><requestId>req-1</requestId>"
+            "<thingSet><item><thingId>t-1</thingId>"
+            "<newFieldSet><item><fooId>f-1</fooId></item></newFieldSet>"
+            "<isNew>true</isNew>"
+            "</item></thingSet></ListThingsResponse>")
+
+    decoded = _decode_things(body)
+
+    # An element newer than the tables must not vanish from the answer.
+    assert decoded["RequestId"] == "req-1"
+    thing = decoded["Things"][0]
+    assert thing["ThingId"] == "t-1"
+    assert thing["NewFields"] == [{"FooId": "f-1"}]
+    assert thing["IsNew"] is True
+
+    # A response shape the tables do not know decodes as decode_response
+    # would decode it.
+    unknown = decode_shaped_response(body, "NoSuchShape",
+                                     members=MINI_RESPONSE_MEMBERS,
+                                     lists=MINI_RESPONSE_LISTS)
+    assert unknown == decode_response(body)
+
+    assert _decode_things("") == {}
+    return
+
+
+def test_myt093_modelled_empty_elements_follow_the_shape():
+    body = ("<ListThingsResponse><thingSet><item>"
+            "<thingId>t-1</thingId><aliasSet/><detail/><status/>"
+            "<blockDeviceMapping/>"
+            "</item></thingSet><ownerSet/></ListThingsResponse>")
+
+    decoded = _decode_things(body)
+
+    thing = decoded["Things"][0]
+    # The shape, not the element's name, says what an empty element is.
+    assert thing["Aliases"] == []
+    assert thing["Detail"] == {}
+    assert thing["State"] == ""
+    assert thing["Mapping"] == ""
+    assert decoded["Owners"] == []
+    return
+
+
+def test_myt171_request_members_are_renamed_by_shape():
+    request = {
+        "Filters": [{"Name": "vpc-id", "Values": ["vpc-1", "vpc-2"]}],
+        "ThingIds": ["t-1"],
+        "Options": {"Groups": ["sg-1"], "DryRun": True},
+        "Groups": ["g-1"],
+    }
+
+    params = flatten_params(_rename_things(request))
+
+    # 'Groups' is renamed under Options and not at the top level: the wire
+    # name belongs to the member of a shape, not to the word.
+    assert params == {
+        "Filter.1.Name": "vpc-id",
+        "Filter.1.Value.1": "vpc-1",
+        "Filter.1.Value.2": "vpc-2",
+        "ThingId.1": "t-1",
+        "Options.SecurityGroupId.1": "sg-1",
+        "Options.DryRun": "true",
+        "Groups.1": "g-1",
+    }
+    return
+
+
+def test_myt171_rename_leaves_unlisted_members_and_the_caller_alone():
+    request = {
+        "Filters": ({"Name": "a", "Values": ("b",)},),
+        "MaxResults": None,
+        "Unmodelled": {"Values": ["kept"]},
+    }
+
+    renamed = _rename_things(request)
+    params = flatten_params(renamed)
+
+    assert params == {
+        "Filter.1.Name": "a",
+        "Filter.1.Value.1": "b",
+        "Unmodelled.Values.1": "kept",
+    }
+    # The caller's structure is not renamed in place.
+    assert sorted(request) == ["Filters", "MaxResults", "Unmodelled"]
+    assert "Values" in request["Filters"][0]
+
+    # With no shape, or one the tables do not know, nothing is renamed.
+    assert _rename_things(request, shape=None) is request
+    assert _rename_things(request, shape="NoSuchShape") is request
     return
