@@ -11,7 +11,10 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import base64
+import hashlib
 import json
+import os
 import urllib.parse
 
 from typing import Any, Dict, List, Optional
@@ -19,6 +22,9 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from ccai import testbase
+
+from ccai.errors.exceptions import SemanticError, SkipError
+from ccai.restclient.base.aspectsrest import ActionPattern, AspectsRest
 
 from ccai.restclient.aws.awserror import ClientError
 from ccai.restclient.aws.awstransport import (
@@ -554,6 +560,456 @@ def test_tag_values_are_xml_escaped():
 
     body = session.calls[0]["body"].decode("utf-8")
     assert "a &amp; b &lt;c&gt;" in body
+    return
+
+
+# ----------------------------------------------------------------------
+# S3 versioning, version listing and batch delete (W10, MYT-402)
+# ----------------------------------------------------------------------
+
+def _md5_of(body: bytes) -> str:
+    return base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode("ascii")
+
+
+def _signed_headers(call: Dict[str, Any]) -> List[str]:
+    authorization = call["headers"]["Authorization"]
+    signed = authorization.split("SignedHeaders=")[1].split(",")[0]
+    return signed.split(";")
+
+
+def test_w10_put_bucket_versioning_matches_the_provisioning_probe():
+    # bucketmanager.enable_versioning calls exactly this.
+    clients, session = _clients()
+    session.queue(FakeResponse(text=""))
+
+    result = clients["s3"].put_bucket_versioning(
+        Bucket="bkt-a", VersioningConfiguration={"Status": "Enabled"})
+
+    call = session.calls[0]
+    assert call["method"] == "PUT"
+    assert call["url"] == "https://s3.us-east-2.amazonaws.com/bkt-a"
+    assert call["params"] == {"versioning": ""}
+    body = call["body"]
+    assert b"<Status>Enabled</Status>" in body
+    assert b"<VersioningConfiguration" in body
+    assert call["headers"]["content-md5"] == _md5_of(body)
+    assert "content-md5" in _signed_headers(call)
+    assert result["ResponseMetadata"]["HTTPStatusCode"] == 200
+    return
+
+
+def test_w10_put_bucket_versioning_suspended():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=""))
+
+    clients["s3"].put_bucket_versioning(
+        Bucket="bkt-a", VersioningConfiguration={"Status": "Suspended"})
+
+    assert b"<Status>Suspended</Status>" in session.calls[0]["body"]
+    return
+
+
+@testbase.parametrize("config", [
+    {"Status": "Disabled"},
+    {},
+    {"Status": "Enabled", "MFADelete": "Enabled"},
+    "Enabled",
+])
+def test_w10_put_bucket_versioning_rejects_bad_configuration(config):
+    clients, session = _clients()
+
+    with testbase.raises(SemanticError):
+        clients["s3"].put_bucket_versioning(
+            Bucket="bkt-a", VersioningConfiguration=config)
+
+    assert session.calls == []
+    return
+
+
+def test_w10_get_bucket_versioning():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/'
+        '2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>')))
+    session.queue(FakeResponse(text=(
+        '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/'
+        '2006-03-01/"/>')))
+
+    enabled = clients["s3"].get_bucket_versioning(Bucket="bkt-a")
+    never = clients["s3"].get_bucket_versioning(Bucket="bkt-b")
+
+    assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["params"] == {"versioning": ""}
+    assert enabled == {"Status": "Enabled"}
+    # A never-versioned bucket has no Status, as in boto3.
+    assert never == {}
+    return
+
+
+def _versions_page(*, versions: List[tuple], markers: List[tuple],
+                   truncated: bool, next_key: Optional[str] = None,
+                   next_version: Optional[str] = None) -> str:
+    parts = ['<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/'
+             '2006-03-01/">', "<Name>bkt-a</Name>",
+             "<EncodingType>url</EncodingType>",
+             "<IsTruncated>{}</IsTruncated>".format(
+                 "true" if truncated else "false")]
+    if next_key is not None:
+        parts.append("<NextKeyMarker>{}</NextKeyMarker>".format(next_key))
+    if next_version is not None:
+        parts.append("<NextVersionIdMarker>{}</NextVersionIdMarker>".format(
+            next_version))
+    for key, version_id, latest in versions:
+        parts.append(
+            "<Version><Key>{}</Key><VersionId>{}</VersionId>"
+            "<IsLatest>{}</IsLatest><Size>12</Size>"
+            "<Owner><ID>abc</ID></Owner></Version>".format(
+                key, version_id, "true" if latest else "false"))
+    for key, version_id, latest in markers:
+        parts.append(
+            "<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId>"
+            "<IsLatest>{}</IsLatest></DeleteMarker>".format(
+                key, version_id, "true" if latest else "false"))
+    parts.append("</ListVersionsResult>")
+    return "".join(parts)
+
+
+def test_w10_list_object_versions_follows_both_markers():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_versions_page(
+        versions=[("a.txt", "v2", True), ("a.txt", "v1", False)],
+        markers=[("b%20c.txt", "m1", True)],
+        truncated=True, next_key="b%20c.txt", next_version="m1")))
+    session.queue(FakeResponse(text=_versions_page(
+        versions=[("d%2Be.txt", "null", True)], markers=[],
+        truncated=False)))
+
+    result = clients["s3"].list_object_versions(Bucket="bkt-a",
+                                                Prefix="logs/")
+
+    first, second = session.calls
+    assert first["method"] == "GET"
+    assert first["url"] == "https://s3.us-east-2.amazonaws.com/bkt-a"
+    assert first["params"] == {"versions": "", "encoding-type": "url",
+                               "prefix": "logs/"}
+    # The next page starts after the last key AND version of the previous
+    # one; the URL-encoded marker is decoded before it is sent back.
+    assert second["params"] == {"versions": "", "encoding-type": "url",
+                                "prefix": "logs/", "key-marker": "b c.txt",
+                                "version-id-marker": "m1"}
+
+    assert [(v["Key"], v["VersionId"]) for v in result["Versions"]] == [
+        ("a.txt", "v2"), ("a.txt", "v1"), ("d+e.txt", "null")]
+    assert [(m["Key"], m["VersionId"]) for m in result["DeleteMarkers"]] == [
+        ("b c.txt", "m1")]
+    assert result["Versions"][0]["IsLatest"] is True
+    assert result["Versions"][1]["IsLatest"] is False
+    assert result["Versions"][0]["Size"] == 12
+    assert "Owner" not in result["Versions"][0]
+    assert result["IsTruncated"] is False
+    return
+
+
+def test_w10_list_object_versions_without_prefix():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_versions_page(
+        versions=[], markers=[], truncated=False)))
+
+    result = clients["s3"].list_object_versions(Bucket="bkt-a")
+
+    assert session.calls[0]["params"] == {"versions": "",
+                                          "encoding-type": "url"}
+    assert result["Versions"] == []
+    assert result["DeleteMarkers"] == []
+    return
+
+
+def test_w10_list_object_versions_stuck_marker_raises():
+    clients, session = _clients()
+    page = _versions_page(versions=[("a", "v1", True)], markers=[],
+                          truncated=True, next_key="a", next_version="v1")
+    session.queue(FakeResponse(text=page))
+    session.queue(FakeResponse(text=page))
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].list_object_versions(Bucket="bkt-a")
+
+    assert caught.value.code == "InvalidPagination"
+    assert len(session.calls) == 2
+    return
+
+
+def test_w10_list_object_versions_truncated_without_marker_raises():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_versions_page(
+        versions=[("a", "v1", True)], markers=[], truncated=True)))
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].list_object_versions(Bucket="bkt-a")
+
+    assert caught.value.code == "InvalidPagination"
+    return
+
+
+@testbase.parametrize("text,code", [
+    ("<html><body>proxy login", "NonXmlResponseBody"),
+    ("", "UnexpectedResponseBody"),
+    ("<html><body>proxy</body></html>", "UnexpectedResponseBody"),
+])
+def test_w10_list_object_versions_unreadable_body_is_not_empty(text, code):
+    # A body that is not a listing must never read as "no versions".
+    clients, session = _clients()
+    session.queue(FakeResponse(text=text))
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].list_object_versions(Bucket="bkt-a")
+
+    assert caught.value.code == code
+    return
+
+
+def test_w10_delete_objects_batches_of_1000_with_content_md5():
+    clients, session = _clients()
+    for _ in range(3):
+        session.queue(FakeResponse(text=(
+            '<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>'
+        )))
+
+    objects = [{"Key": "k{}".format(index), "VersionId": "v{}".format(index)}
+               for index in range(2500)]
+    result = clients["s3"].delete_objects(Bucket="bkt-a",
+                                          Delete={"Objects": objects})
+
+    assert len(session.calls) == 3
+    counts = []
+    for call in session.calls:
+        assert call["method"] == "POST"
+        assert call["url"] == "https://s3.us-east-2.amazonaws.com/bkt-a"
+        assert call["params"] == {"delete": ""}
+        assert call["headers"]["content-md5"] == _md5_of(call["body"])
+        assert "content-md5" in _signed_headers(call)
+        text = call["body"].decode("utf-8")
+        # Quiet defaults to True.
+        assert "<Quiet>true</Quiet>" in text
+        counts.append(text.count("<Object>"))
+    assert counts == [1000, 1000, 500]
+    assert ("<Object><Key>k1000</Key><VersionId>v1000</VersionId></Object>"
+            in session.calls[1]["body"].decode("utf-8"))
+    assert result == {"Deleted": [], "Errors": []}
+    return
+
+
+def test_w10_delete_objects_renders_keys_safely():
+    clients, session = _clients()
+    session.queue(FakeResponse(text="<DeleteResult/>"))
+
+    clients["s3"].delete_objects(Bucket="bkt-a", Delete={
+        "Objects": [{"Key": "a&b<c>.txt"}, {"Key": "plain", "VersionId": None}],
+        "Quiet": True})
+
+    text = session.calls[0]["body"].decode("utf-8")
+    assert "<Object><Key>a&amp;b&lt;c&gt;.txt</Key></Object>" in text
+    # No VersionId element for a current-version delete.
+    assert "<Object><Key>plain</Key></Object>" in text
+    return
+
+
+def test_w10_delete_objects_verbose_returns_deleted():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<DeleteResult>"
+        "<Deleted><Key>a</Key><VersionId>v1</VersionId></Deleted>"
+        "<Deleted><Key>b</Key><DeleteMarker>true</DeleteMarker>"
+        "<DeleteMarkerVersionId>m9</DeleteMarkerVersionId></Deleted>"
+        "</DeleteResult>")))
+
+    result = clients["s3"].delete_objects(Bucket="bkt-a", Delete={
+        "Objects": [{"Key": "a", "VersionId": "v1"}, {"Key": "b"}],
+        "Quiet": False})
+
+    assert "<Quiet>" not in session.calls[0]["body"].decode("utf-8")
+    assert result["Deleted"] == [
+        {"Key": "a", "VersionId": "v1"},
+        {"Key": "b", "DeleteMarker": True, "DeleteMarkerVersionId": "m9"}]
+    assert result["Errors"] == []
+    return
+
+
+def test_w10_delete_objects_per_key_errors_raise_after_every_batch():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<DeleteResult><Error><Key>k3</Key><VersionId>v3</VersionId>"
+        "<Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+        "</DeleteResult>")))
+    session.queue(FakeResponse(text=(
+        "<DeleteResult><Error><Key>k1001</Key><VersionId>v1001</VersionId>"
+        "<Code>InternalError</Code><Message>try again</Message></Error>"
+        "</DeleteResult>")))
+
+    objects = [{"Key": "k{}".format(index), "VersionId": "v{}".format(index)}
+               for index in range(1200)]
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].delete_objects(Bucket="bkt-a",
+                                     Delete={"Objects": objects})
+
+    # The second batch is still sent; the failures are raised together.
+    assert len(session.calls) == 2
+    xcpt = caught.value
+    assert xcpt.code == "DeleteObjectsError"
+    assert xcpt.response["Error"]["Code"] == "DeleteObjectsError"
+    message = str(xcpt)
+    assert "'k3'" in message and "AccessDenied" in message
+    assert "'k1001'" in message and "InternalError" in message
+    assert [entry["Key"] for entry in xcpt.response["Errors"]] == [
+        "k3", "k1001"]
+    return
+
+
+def test_w10_delete_objects_error_document_with_200_raises():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=(
+        "<Error><Code>SlowDown</Code><Message>Reduce your request rate."
+        "</Message></Error>")))
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].delete_objects(Bucket="bkt-a",
+                                     Delete={"Objects": [{"Key": "a"}]})
+
+    assert caught.value.code == "SlowDown"
+    return
+
+
+def test_w10_delete_objects_non_xml_body_raises():
+    clients, session = _clients()
+    session.queue(FakeResponse(text="<html>proxy"))
+
+    with testbase.raises(ClientError) as caught:
+        clients["s3"].delete_objects(Bucket="bkt-a",
+                                     Delete={"Objects": [{"Key": "a"}]})
+
+    assert caught.value.code == "NonXmlResponseBody"
+    return
+
+
+def test_w10_delete_objects_nothing_to_delete_sends_nothing():
+    clients, session = _clients()
+
+    result = clients["s3"].delete_objects(Bucket="bkt-a",
+                                          Delete={"Objects": []})
+
+    assert session.calls == []
+    assert result == {"Deleted": [], "Errors": []}
+    return
+
+
+@testbase.parametrize("delete", [
+    None,
+    {},
+    {"Objects": "a"},
+    {"Objects": [{"VersionId": "v1"}]},
+    {"Objects": [{"Key": ""}]},
+    {"Objects": [{"Key": "a", "VersionId": 7}]},
+    {"Objects": [{"Key": "a"}], "Quiet": "yes"},
+])
+def test_w10_delete_objects_rejects_malformed_requests(delete):
+    clients, session = _clients()
+
+    with testbase.raises(SemanticError):
+        clients["s3"].delete_objects(Bucket="bkt-a", Delete=delete)
+
+    assert session.calls == []
+    return
+
+
+def test_w10_empty_a_versioned_bucket_end_to_end():
+    # What provisioning's BucketManager.destroy needs: list every version
+    # and delete marker, delete them by key and version id, then delete the
+    # bucket.
+    clients, session = _clients()
+    session.queue(FakeResponse(text=_versions_page(
+        versions=[("a", "v2", True), ("a", "v1", False)],
+        markers=[("b", "m1", True)], truncated=False)))
+    session.queue(FakeResponse(text="<DeleteResult/>"))
+    session.queue(FakeResponse(status_code=204, text=""))
+
+    s3 = clients["s3"]
+    listing = s3.list_object_versions(Bucket="bkt-a")
+    objects = [{"Key": entry["Key"], "VersionId": entry["VersionId"]}
+               for entry in listing["Versions"] + listing["DeleteMarkers"]]
+    s3.delete_objects(Bucket="bkt-a", Delete={"Objects": objects})
+    s3.delete_bucket(Bucket="bkt-a")
+
+    text = session.calls[1]["body"].decode("utf-8")
+    for key, version_id in (("a", "v2"), ("a", "v1"), ("b", "m1")):
+        assert ("<Object><Key>{}</Key><VersionId>{}</VersionId></Object>"
+                .format(key, version_id)) in text
+    assert session.calls[2]["method"] == "DELETE"
+    return
+
+
+@testbase.parametrize("operation,kwargs", [
+    ("put_bucket_versioning",
+     {"Bucket": "b", "VersioningConfiguration": {"Status": "Enabled"}}),
+    ("get_bucket_versioning", {"Bucket": "b"}),
+    ("list_object_versions", {"Bucket": "b"}),
+    ("delete_objects", {"Bucket": "b", "Delete": {"Objects": [{"Key": "a"}]}}),
+])
+def test_w10_unsupported_action_pattern_is_refused(operation, kwargs):
+    # The S3 calls make one attempt; a persistence pattern the caller asked
+    # for is refused rather than silently ignored.
+    clients, session = _clients()
+    aspects = AspectsRest(action_pattern=ActionPattern.DO_UNTIL_SUCCESS)
+
+    with testbase.raises(SemanticError):
+        getattr(clients["s3"], operation)(aspects=aspects, **kwargs)
+
+    assert session.calls == []
+    return
+
+
+def test_w10_explicit_single_call_aspects_are_accepted():
+    clients, session = _clients()
+    session.queue(FakeResponse(text=""))
+
+    clients["s3"].put_bucket_versioning(
+        Bucket="b", VersioningConfiguration={"Status": "Enabled"},
+        aspects=AspectsRest(action_pattern=ActionPattern.SINGLE_CALL))
+
+    assert len(session.calls) == 1
+    return
+
+
+def test_w10_live_versioned_bucket_round_trip():
+    # Needs a real, disposable S3 bucket: every version in it is deleted.
+    if os.environ.get("RUN_LIVE_AWS_S3", "0") != "1":
+        raise SkipError("RUN_LIVE_AWS_S3 != 1; live S3 test skipped (needs "
+                        "a disposable bucket in CCAI_LIVE_S3_BUCKET).")
+
+    bucket = os.environ.get("CCAI_LIVE_S3_BUCKET", "")
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID", "")
+    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    if len(bucket) == 0 or len(access_key) == 0 or len(secret_key) == 0:
+        raise SkipError("CCAI_LIVE_S3_BUCKET, AWS_ACCESS_KEY_ID and "
+                        "AWS_SECRET_ACCESS_KEY must be set.")
+
+    transport = AwsTransport(access_key=access_key, secret_key=secret_key,
+                             region=region,
+                             session_token=os.environ.get("AWS_SESSION_TOKEN"))
+    s3 = build_clients(transport=transport)["s3"]
+
+    s3.put_bucket_versioning(Bucket=bucket,
+                             VersioningConfiguration={"Status": "Enabled"})
+    assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+
+    listing = s3.list_object_versions(Bucket=bucket)
+    objects = [{"Key": entry["Key"], "VersionId": entry["VersionId"]}
+               for entry in listing["Versions"] + listing["DeleteMarkers"]]
+    s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+
+    after = s3.list_object_versions(Bucket=bucket)
+    assert after["Versions"] == [] and after["DeleteMarkers"] == []
     return
 
 
