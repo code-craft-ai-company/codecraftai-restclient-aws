@@ -177,6 +177,21 @@ transport as compute.
    `&`, `<`, and `>` in keys and values.
 5. THE SYSTEM SHALL address the tagging sub-resource with the query parameter
    `tagging` so that it is included in the signature.
+6. THE SYSTEM SHALL implement `put_bucket_versioning(Bucket=,
+   VersioningConfiguration={"Status": "Enabled"|"Suspended"})`,
+   `get_bucket_versioning`, `list_object_versions(Bucket=, Prefix=)` and
+   `delete_objects(Bucket=, Delete={"Objects": [...], "Quiet": ...})` on
+   `S3Client`, each taking a keyword-only `aspects` (only `SINGLE_CALL` is
+   implemented; any other action pattern raises `SemanticError`) (W10,
+   provisioning MYT-402).
+7. WHEN `list_object_versions` receives a truncated page THE SYSTEM SHALL
+   follow `NextKeyMarker` / `NextVersionIdMarker` until `IsTruncated` is false,
+   and SHALL raise `ClientError` (`InvalidPagination`) for a page that cannot be
+   continued and for a body that is not a listing, never returning a partial
+   or empty answer.
+8. WHEN `delete_objects` is invoked THE SYSTEM SHALL send at most 1000 keys per
+   request, each request carrying `Content-MD5`, and SHALL raise `ClientError`
+   (`DeleteObjectsError`) listing every key S3 reports as not deleted.
 
 ### Requirement 7: Provide the Route53 Record Surface
 

@@ -41,6 +41,7 @@
 - [x] 25. JSON-service tests: target headers per service, `None` dropping, `__type` namespace stripping.
 - [x] 26. Codec tests over captured shapes (VPCs, reservations, security groups, route tables, gateways, volumes) plus empty-collection and unwrapped-repetition cases.
 - [x] 27. Migrate the suite from pytest to testbase (`testbase.raises`, `testbase.parametrize`).
+- [x] 35. W10 (MYT-402): `S3Client.put_bucket_versioning`, `get_bucket_versioning`, `list_object_versions` (paginated, URL-encoded keys) and `delete_objects` (1000-key batches, `Content-MD5`, per-key errors raise), with tests in `test_serviceclients.py` (`test_w10_*`; the live test is skipped unless `RUN_LIVE_AWS_S3=1`).
 
 ## Open Items
 

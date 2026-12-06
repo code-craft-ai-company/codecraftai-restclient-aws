@@ -15,12 +15,21 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import base64
+import hashlib
 import json
 import os
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 import urllib.parse
 import xml.etree.ElementTree as ElementTree
+
+from ccai.errors.exceptions import SemanticError
+from ccai.restclient.base.aspectsrest import (
+    ActionPattern,
+    AspectsRest,
+    DEFAULT_REST_ASPECTS,
+)
 
 from ccai.restclient.aws.awserror import ClientError
 from ccai.restclient.aws.awstransport import AwsTransport, endpoint_for
@@ -49,6 +58,15 @@ ROUTE53_API_VERSION = "2013-04-01"
 SSM_TARGET_PREFIX = "AmazonSSM"
 
 FSX_TARGET_PREFIX = "AWSSimbaAPIService_v20180301"
+
+S3_XML_NAMESPACE = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+# S3 rejects a DeleteObjects request naming more keys than this.
+S3_DELETE_OBJECTS_MAX = 1000
+
+# The two states a bucket's versioning can be put into; a bucket that was
+# never versioned cannot be returned to "unversioned".
+S3_VERSIONING_STATUSES = ("Enabled", "Suspended")
 
 
 class Ec2Client:
@@ -165,8 +183,10 @@ class S3Client:
     """
         The S3 client, speaking REST-XML.
 
-        Only the bucket-level operations the provisioning venue uses are
-        implemented.
+        Only the operations the provisioning venue uses are implemented: the
+        bucket lifecycle and tagging, bucket versioning, and the version
+        listing and batch delete needed to empty a (versioned) bucket before
+        it is deleted.
     """
 
     def __init__(self, *, transport: AwsTransport,
@@ -378,6 +398,359 @@ class S3Client:
 
         rtnval = {"ResponseMetadata": {
             "HTTPStatusCode": getattr(response, "status_code", 204)}}
+        return rtnval
+
+    def put_bucket_versioning(self, *, Bucket: str,
+                              VersioningConfiguration: Dict[str, Any],
+                              aspects: AspectsRest = DEFAULT_REST_ASPECTS
+                              ) -> Dict[str, Any]:
+        """
+            Turn a bucket's versioning on (``Enabled``) or off
+            (``Suspended``).
+
+            ``PUT /<bucket>?versioning`` with a ``VersioningConfiguration``
+            body; the body's MD5 is sent as ``Content-MD5``.
+
+            :param Bucket: The bucket name.
+            :param VersioningConfiguration: A dict carrying ``Status``, either
+                ``"Enabled"`` or ``"Suspended"``.  ``MFADelete`` is not
+                supported (it needs the MFA device's serial and token on the
+                request).
+            :param aspects: The aspects of the call.  Only
+                ``ActionPattern.SINGLE_CALL`` is implemented.
+
+            :returns: A response-metadata dict.
+
+            :raises: :class:`SemanticError` when the configuration carries
+                another status, any other member, or the aspects ask for an
+                action pattern other than ``SINGLE_CALL``;
+                :class:`ClientError` when S3 refuses the request.
+        """
+        _require_single_call(aspects=aspects,
+                             operation="put_bucket_versioning")
+
+        config = VersioningConfiguration
+        if isinstance(config, dict) is False:
+            errmsg = ("put_bucket_versioning: VersioningConfiguration must "
+                      "be a dict carrying 'Status', got {}.".format(
+                          type(config).__name__))
+            raise SemanticError(errmsg)
+
+        unsupported = sorted(name for name in config if name != "Status")
+        if len(unsupported) > 0:
+            errmsg = ("put_bucket_versioning: unsupported "
+                      "VersioningConfiguration members {}; only 'Status' "
+                      "is supported.".format(unsupported))
+            raise SemanticError(errmsg)
+
+        status = config.get("Status", None)
+        if status not in S3_VERSIONING_STATUSES:
+            errmsg = ("put_bucket_versioning: Status must be one of {}, "
+                      "got {!r}.".format(list(S3_VERSIONING_STATUSES),
+                                         status))
+            raise SemanticError(errmsg)
+
+        body = ('<VersioningConfiguration xmlns="{}">'
+                "<Status>{}</Status>"
+                "</VersioningConfiguration>".format(S3_XML_NAMESPACE, status)
+                ).encode("utf-8")
+
+        response = self._call(method="PUT", path="/{}".format(Bucket),
+                              params={"versioning": ""}, body=body,
+                              headers={"content-type": "application/xml",
+                                       "content-md5": _content_md5(body)})
+
+        rtnval = {"ResponseMetadata": {
+            "HTTPStatusCode": getattr(response, "status_code", 200)}}
+        return rtnval
+
+    def get_bucket_versioning(self, *, Bucket: str,
+                              aspects: AspectsRest = DEFAULT_REST_ASPECTS
+                              ) -> Dict[str, Any]:
+        """
+            Read a bucket's versioning state.
+
+            :param Bucket: The bucket name.
+            :param aspects: The aspects of the call.  Only
+                ``ActionPattern.SINGLE_CALL`` is implemented.
+
+            :returns: A dict carrying ``Status`` (``"Enabled"`` or
+                ``"Suspended"``) and ``MFADelete`` when S3 reports them.  A
+                bucket that was never versioned has neither key, as in
+                boto3.
+
+            :raises: :class:`ClientError` when S3 refuses the request or
+                answers with a body that is not XML.
+        """
+        _require_single_call(aspects=aspects,
+                             operation="get_bucket_versioning")
+
+        path = "/{}".format(Bucket)
+        response = self._call(method="GET", path=path,
+                              params={"versioning": ""})
+
+        rtnval: Dict[str, Any] = {}
+
+        root = _parse_xml_body(response=response,
+                               operation="GetBucketVersioning",
+                               url="{}{}".format(self._endpoint, path))
+        if root is not None:
+            for child in root:
+                name = strip_namespace(child.tag)
+                if name in ("Status", "MFADelete"):
+                    rtnval[name] = (child.text or "").strip()
+
+        return rtnval
+
+    def list_object_versions(self, *, Bucket: str,
+                             Prefix: Optional[str] = None,
+                             aspects: AspectsRest = DEFAULT_REST_ASPECTS
+                             ) -> Dict[str, Any]:
+        """
+            List every object version and delete marker in a bucket.
+
+            ``GET /<bucket>?versions``, following ``NextKeyMarker`` /
+            ``NextVersionIdMarker`` until ``IsTruncated`` is false, so the
+            answer is the whole listing rather than its first page (a version
+            missing from the listing would survive an "empty the bucket"
+            sweep).  Keys are requested URL-encoded and decoded here, as
+            botocore does, so a key holding characters XML cannot carry still
+            lists.  In a bucket that was never versioned every object is
+            listed with ``VersionId`` ``"null"``, which
+            :meth:`delete_objects` accepts.
+
+            :param Bucket: The bucket name.
+            :param Prefix: Optional key prefix limiting the listing.
+            :param aspects: The aspects of the call.  Only
+                ``ActionPattern.SINGLE_CALL`` is implemented; each page is
+                one call.
+
+            :returns: A dict carrying ``Versions`` and ``DeleteMarkers``, each
+                a list of dicts with at least ``Key``, ``VersionId`` and
+                ``IsLatest`` (versions also carry ``Size``, ``ETag``,
+                ``LastModified`` and ``StorageClass`` when S3 reports them),
+                plus ``Name``, ``Prefix`` and ``IsTruncated`` (always
+                ``False``).
+
+            :raises: :class:`ClientError` when S3 refuses a page, answers a
+                body that is not XML, or answers a truncated page without a
+                new marker.
+        """
+        _require_single_call(aspects=aspects,
+                             operation="list_object_versions")
+
+        path = "/{}".format(Bucket)
+        url = "{}{}".format(self._endpoint, path)
+
+        versions: List[Dict[str, Any]] = []
+        markers: List[Dict[str, Any]] = []
+        markers_seen: List[Tuple[str, str]] = []
+
+        key_marker: Optional[str] = None
+        version_marker: Optional[str] = None
+
+        while True:
+            params: Dict[str, Any] = {"versions": "", "encoding-type": "url"}
+            if Prefix is not None:
+                params["prefix"] = Prefix
+            if key_marker is not None:
+                params["key-marker"] = key_marker
+            if version_marker is not None:
+                params["version-id-marker"] = version_marker
+
+            response = self._call(method="GET", path=path, params=params)
+
+            root = _parse_xml_body(response=response,
+                                   operation="ListObjectVersions", url=url)
+            if root is None:
+                # An empty success body is not a listing; reading it as
+                # "no versions" would let a non-empty bucket pass as empty.
+                _raise_unreadable(response=response,
+                                  operation="ListObjectVersions", url=url,
+                                  reason="empty body")
+            if strip_namespace(root.tag) != "ListVersionsResult":
+                _raise_unreadable(response=response,
+                                  operation="ListObjectVersions", url=url,
+                                  reason="unexpected root element <{}>".format(
+                                      strip_namespace(root.tag)),
+                                  root=root)
+
+            page = _decode_versions_page(root=root)
+            versions.extend(page["Versions"])
+            markers.extend(page["DeleteMarkers"])
+
+            if page["IsTruncated"] is not True:
+                break
+
+            next_key = page["NextKeyMarker"]
+            next_version = page["NextVersionIdMarker"]
+            pair = (next_key or "", next_version or "")
+            if next_key is None or len(next_key) == 0 or pair in markers_seen:
+                err_msg_lines = ["S3 answered a truncated object-version "
+                                 "page that cannot be continued."]
+                err_msg_lines.append("URL: {}".format(url))
+                err_msg_lines.append("NEXT KEY MARKER: {!r}".format(next_key))
+                err_msg_lines.append("NEXT VERSION ID MARKER: {!r}".format(
+                    next_version))
+                err_msg_lines.append("ENTRIES READ: {}".format(
+                    len(versions) + len(markers)))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ClientError(err_msg, code="InvalidPagination",
+                                  status=getattr(response, "status_code", 0),
+                                  detail="truncated page without a new "
+                                         "NextKeyMarker/NextVersionIdMarker",
+                                  body=getattr(response, "text", ""))
+            markers_seen.append(pair)
+
+            key_marker = next_key
+            version_marker = next_version
+
+        rtnval = {
+            "Name": Bucket,
+            "Prefix": Prefix if Prefix is not None else "",
+            "Versions": versions,
+            "DeleteMarkers": markers,
+            "IsTruncated": False,
+        }
+        return rtnval
+
+    def delete_objects(self, *, Bucket: str, Delete: Dict[str, Any],
+                       aspects: AspectsRest = DEFAULT_REST_ASPECTS
+                       ) -> Dict[str, Any]:
+        """
+            Delete objects, or specific object versions, from a bucket.
+
+            ``POST /<bucket>?delete`` with a ``Delete`` body, in batches of at
+            most :data:`S3_DELETE_OBJECTS_MAX` keys (the S3 limit), each with
+            the ``Content-MD5`` S3 requires for this call.  Every batch is
+            sent; S3 then reports per key, and any key it could not delete
+            is raised once all batches have been sent, never returned
+            silently.
+
+            Naming a ``VersionId`` removes that version permanently; naming
+            only a ``Key`` in a versioned bucket merely adds a delete marker.
+            To empty a versioned bucket, delete every entry of
+            :meth:`list_object_versions` (versions AND delete markers) by key
+            and version id.
+
+            :param Bucket: The bucket name.
+            :param Delete: A dict carrying ``Objects``, a list of dicts with
+                ``Key`` and an optional ``VersionId``, and an optional
+                ``Quiet``.  Unlike boto3, ``Quiet`` defaults to ``True`` here:
+                S3 then reports only the failures, which is all a caller
+                emptying a bucket needs.
+            :param aspects: The aspects of the call.  Only
+                ``ActionPattern.SINGLE_CALL`` is implemented; each batch is
+                one call.
+
+            :returns: A dict carrying ``Deleted`` (empty in quiet mode) and
+                ``Errors`` (always empty, since errors raise).
+
+            :raises: :class:`ClientError` with code ``DeleteObjectsError``
+                when S3 reports keys it did not delete; the message lists
+                every failed key, version id and S3 error code, and
+                ``xcpt.response`` carries ``Errors`` and ``Deleted``.
+                :class:`ClientError` when S3 refuses a batch outright (raised
+                at once) or answers a body that is not XML.
+                :class:`SemanticError` when ``Delete`` is malformed or the
+                aspects ask for an action pattern other than ``SINGLE_CALL``.
+        """
+        _require_single_call(aspects=aspects, operation="delete_objects")
+
+        if isinstance(Delete, dict) is False:
+            errmsg = ("delete_objects: Delete must be a dict carrying "
+                      "'Objects', got {}.".format(type(Delete).__name__))
+            raise SemanticError(errmsg)
+
+        objects = Delete.get("Objects", None)
+        if isinstance(objects, (list, tuple)) is False:
+            errmsg = ("delete_objects: Delete['Objects'] must be a list of "
+                      "{'Key': ..., 'VersionId': ...} dicts.")
+            raise SemanticError(errmsg)
+
+        quiet = Delete.get("Quiet", True)
+        if isinstance(quiet, bool) is False:
+            errmsg = ("delete_objects: Delete['Quiet'] must be a bool, got "
+                      "{!r}.".format(quiet))
+            raise SemanticError(errmsg)
+
+        entries: List[Tuple[str, Optional[str]]] = []
+        for index, item in enumerate(objects):
+            key = item.get("Key", None) if isinstance(item, dict) else None
+            if isinstance(key, str) is False or len(key) == 0:
+                errmsg = ("delete_objects: Delete['Objects'][{}] has no "
+                          "'Key'.".format(index))
+                raise SemanticError(errmsg)
+            version_id = item.get("VersionId", None)
+            if version_id is not None and isinstance(version_id, str) is False:
+                errmsg = ("delete_objects: Delete['Objects'][{}]['VersionId'] "
+                          "must be a str.".format(index))
+                raise SemanticError(errmsg)
+            entries.append((key, version_id))
+
+        path = "/{}".format(Bucket)
+        url = "{}{}".format(self._endpoint, path)
+
+        deleted: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        last_response: Any = None
+
+        for start in range(0, len(entries), S3_DELETE_OBJECTS_MAX):
+            batch = entries[start:start + S3_DELETE_OBJECTS_MAX]
+            body = _render_delete(entries=batch, quiet=quiet).encode("utf-8")
+
+            response = self._call(method="POST", path=path,
+                                  params={"delete": ""}, body=body,
+                                  headers={"content-type": "application/xml",
+                                           "content-md5": _content_md5(body)})
+            last_response = response
+
+            root = _parse_xml_body(response=response,
+                                   operation="DeleteObjects", url=url)
+            if root is None:
+                if quiet is True:
+                    # Quiet mode lists only failures; S3 may answer an
+                    # all-success batch with an empty result.
+                    continue
+                _raise_unreadable(response=response, operation="DeleteObjects",
+                                  url=url, reason="empty body")
+
+            if strip_namespace(root.tag) != "DeleteResult":
+                # For example a whole-request <Error> delivered with a
+                # success status: nothing in it confirms a deletion.
+                _raise_unreadable(response=response, operation="DeleteObjects",
+                                  url=url, reason="unexpected root element "
+                                  "<{}>".format(strip_namespace(root.tag)),
+                                  root=root)
+
+            batch_deleted, batch_errors = _decode_delete_result(root=root)
+            deleted.extend(batch_deleted)
+            errors.extend(batch_errors)
+
+        if len(errors) > 0:
+            err_msg_lines = ["S3 did not delete {} of the {} requested "
+                             "objects.".format(len(errors), len(entries))]
+            err_msg_lines.append("URL: {}".format(url))
+            err_msg_lines.append("FAILED KEYS:")
+            for entry in errors:
+                err_msg_lines.append("    {!r} version={!r} code={} "
+                                     "message={}".format(
+                                         entry.get("Key", ""),
+                                         entry.get("VersionId", None),
+                                         entry.get("Code", ""),
+                                         entry.get("Message", "")))
+            err_msg = os.linesep.join(err_msg_lines)
+
+            xcpt = ClientError(
+                err_msg, code="DeleteObjectsError",
+                status=getattr(last_response, "status_code", 0),
+                detail="{} keys were not deleted".format(len(errors)),
+                body=getattr(last_response, "text", ""))
+            xcpt.response["Errors"] = errors
+            xcpt.response["Deleted"] = deleted
+            raise xcpt
+
+        rtnval = {"Deleted": deleted, "Errors": []}
         return rtnval
 
 
@@ -650,6 +1023,243 @@ def _escape(value: str) -> str:
     """
     rtnval = (value.replace("&", "&amp;").replace("<", "&lt;")
               .replace(">", "&gt;"))
+    return rtnval
+
+
+def _require_single_call(*, aspects: Any, operation: str) -> None:
+    """
+        Refuse an action pattern the S3 operations do not implement.
+
+        The S3 operations make exactly one attempt per request; quietly
+        ignoring a caller's ``DO_UNTIL_SUCCESS`` would take the persistence
+        decision away from it, so any other pattern is refused.
+
+        :param aspects: The caller's aspects.
+        :param operation: The operation name, for the message.
+
+        :returns: ``None``
+
+        :raises: :class:`SemanticError` for any pattern but ``SINGLE_CALL``.
+    """
+    pattern = getattr(aspects, "action_pattern", ActionPattern.SINGLE_CALL)
+    if pattern != ActionPattern.SINGLE_CALL:
+        errmsg = ("{}: only ActionPattern.SINGLE_CALL is implemented by the "
+                  "S3 client, got {!r}.".format(operation, pattern))
+        raise SemanticError(errmsg)
+    return
+
+
+def _content_md5(body: bytes) -> str:
+    """
+        Compute the ``Content-MD5`` header value of a request body.
+
+        MD5 is what S3 requires here as an integrity check, not a security
+        primitive; ``usedforsecurity=False`` keeps it available on FIPS
+        builds.
+
+        :param body: The request body.
+
+        :returns: The base64 encoded MD5 digest.
+    """
+    digest = hashlib.md5(body, usedforsecurity=False).digest()
+    rtnval = base64.b64encode(digest).decode("ascii")
+    return rtnval
+
+
+def _parse_xml_body(*, response: Any, operation: str,
+                    url: str) -> Optional[ElementTree.Element]:
+    """
+        Parse a success response's XML body.
+
+        :param response: The response.
+        :param operation: The operation name, for the message.
+        :param url: The URL, for the message.
+
+        :returns: The root element, or None when the body is empty.
+
+        :raises: :class:`ClientError` with code ``NonXmlResponseBody`` when a
+            non-empty body is not XML (an intercepting proxy's HTML page, a
+            truncated body), which must not read as an empty answer.
+    """
+    text = getattr(response, "text", "")
+    if text is None or len(text.strip()) == 0:
+        rtnval: Optional[ElementTree.Element] = None
+        return rtnval
+
+    try:
+        rtnval = ElementTree.fromstring(text)
+    except ElementTree.ParseError as xcpt:
+        status = getattr(response, "status_code", 0)
+        excerpt = text.strip()[:200]
+
+        err_msg_lines = ["S3 answered with a body that is not XML."]
+        err_msg_lines.append("OPERATION: {}".format(operation))
+        err_msg_lines.append("URL: {}".format(url))
+        err_msg_lines.append("STATUS: {}".format(status))
+        err_msg_lines.append("BODY: {}".format(excerpt))
+        err_msg = os.linesep.join(err_msg_lines)
+
+        raise ClientError(err_msg, code="NonXmlResponseBody", status=status,
+                          detail=excerpt, body=text) from xcpt
+
+    return rtnval
+
+
+def _raise_unreadable(*, response: Any, operation: str, url: str,
+                      reason: str,
+                      root: Optional[ElementTree.Element] = None
+                      ) -> NoReturn:
+    """
+        Raise for a success response whose body cannot be the answer.
+
+        An ``<Error>`` document keeps its own code, so callers can key on it
+        as they would on a failed status.
+
+        :param response: The response.
+        :param operation: The operation name, for the message.
+        :param url: The URL, for the message.
+        :param reason: What is wrong with the body.
+        :param root: The parsed body, when there is one.
+
+        :returns: Never returns.
+
+        :raises: :class:`ClientError`.
+    """
+    status = getattr(response, "status_code", 0)
+    text = getattr(response, "text", "") or ""
+
+    code = "UnexpectedResponseBody"
+    detail = reason
+    if root is not None and strip_namespace(root.tag) == "Error":
+        for child in root:
+            name = strip_namespace(child.tag)
+            if name == "Code" and len((child.text or "").strip()) > 0:
+                code = (child.text or "").strip()
+            elif name == "Message":
+                detail = (child.text or "").strip()
+
+    err_msg_lines = ["S3 answered a success status with a body that is not "
+                     "a {} result ({}).".format(operation, reason)]
+    err_msg_lines.append("URL: {}".format(url))
+    err_msg_lines.append("STATUS: {}".format(status))
+    err_msg_lines.append("CODE: {}".format(code))
+    err_msg_lines.append("MESSAGE: {}".format(detail))
+    err_msg = os.linesep.join(err_msg_lines)
+
+    raise ClientError(err_msg, code=code, status=status, detail=detail,
+                      body=text)
+
+
+def _decode_versions_page(*, root: ElementTree.Element) -> Dict[str, Any]:
+    """
+        Decode one ``ListVersionsResult`` page.
+
+        :param root: The page's root element.
+
+        :returns: A dict carrying ``Versions``, ``DeleteMarkers``,
+            ``IsTruncated``, ``NextKeyMarker`` and ``NextVersionIdMarker``
+            (None when absent), with URL-encoded keys decoded.
+    """
+    versions: List[Dict[str, Any]] = []
+    markers: List[Dict[str, Any]] = []
+    top: Dict[str, str] = {}
+
+    for element in root:
+        name = strip_namespace(element.tag)
+        if name in ("Version", "DeleteMarker"):
+            entry: Dict[str, Any] = {}
+            for child in element:
+                if len(child) > 0:
+                    # Owner and other nested structures are not needed.
+                    continue
+                entry[strip_namespace(child.tag)] = (child.text or "").strip()
+            if "IsLatest" in entry:
+                entry["IsLatest"] = entry["IsLatest"].lower() == "true"
+            if "Size" in entry and entry["Size"].isdigit() is True:
+                entry["Size"] = int(entry["Size"])
+            if name == "Version":
+                versions.append(entry)
+            else:
+                markers.append(entry)
+        elif len(element) == 0:
+            top[name] = (element.text or "").strip()
+
+    encoded = top.get("EncodingType", "") == "url"
+
+    def _decoded(value: Optional[str]) -> Optional[str]:
+        if value is None or encoded is False:
+            return value
+        return urllib.parse.unquote_plus(value)
+
+    for entry in versions + markers:
+        if "Key" in entry:
+            entry["Key"] = _decoded(entry["Key"])
+
+    rtnval = {
+        "Versions": versions,
+        "DeleteMarkers": markers,
+        "IsTruncated": top.get("IsTruncated", "false").lower() == "true",
+        "NextKeyMarker": _decoded(top.get("NextKeyMarker", None)),
+        "NextVersionIdMarker": top.get("NextVersionIdMarker", None),
+    }
+    return rtnval
+
+
+def _render_delete(*, entries: List[Tuple[str, Optional[str]]],
+                   quiet: bool) -> str:
+    """
+        Render a DeleteObjects request body.
+
+        :param entries: The ``(key, version_id)`` pairs, version id None for
+            the current version.
+        :param quiet: Whether S3 should report only failures.
+
+        :returns: The XML body.
+    """
+    parts: List[str] = []
+    if quiet is True:
+        parts.append("<Quiet>true</Quiet>")
+
+    for key, version_id in entries:
+        rendered = "<Key>{}</Key>".format(_escape(key))
+        if version_id is not None:
+            rendered += "<VersionId>{}</VersionId>".format(_escape(version_id))
+        parts.append("<Object>{}</Object>".format(rendered))
+
+    rtnval = '<Delete xmlns="{}">{}</Delete>'.format(S3_XML_NAMESPACE,
+                                                     "".join(parts))
+    return rtnval
+
+
+def _decode_delete_result(*, root: ElementTree.Element) -> Any:
+    """
+        Decode a ``DeleteResult``.
+
+        :param root: The result's root element.
+
+        :returns: A ``(deleted, errors)`` pair of lists of dicts; deleted
+            entries carry ``Key`` and, when present, ``VersionId``,
+            ``DeleteMarker`` and ``DeleteMarkerVersionId``; errors carry
+            ``Key``, ``VersionId``, ``Code`` and ``Message``.
+    """
+    deleted: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+
+    for element in root:
+        name = strip_namespace(element.tag)
+        if name not in ("Deleted", "Error"):
+            continue
+        entry: Dict[str, Any] = {}
+        for child in element:
+            entry[strip_namespace(child.tag)] = (child.text or "").strip()
+        if "DeleteMarker" in entry:
+            entry["DeleteMarker"] = entry["DeleteMarker"].lower() == "true"
+        if name == "Deleted":
+            deleted.append(entry)
+        else:
+            errors.append(entry)
+
+    rtnval = (deleted, errors)
     return rtnval
 
 
